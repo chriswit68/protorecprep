@@ -456,8 +456,12 @@ Bei Typed-Framing wird die Typ-ID über die Rückrichtung der `type_map`
 | `--target <host:port>` | erforderlich | Zielserver |
 | `--speed <factor>` | `1.0` | `1.0` = Echtzeit, `2.0` = doppelt so schnell, `0` = ungebremst |
 | `--direction <in\|out\|both>` | `in` | Aufgezeichnete Richtung, die gesendet wird |
-| `--proto <file.proto>` | – | Optional: Schema-Digest der Aufnahme validieren |
+| `--proto <file.proto>` | – | Optional: Schema-Digest der Aufnahme validieren (Pflicht bei `--init-*`) |
 | `--proto-path <dir>` | – | Zusätzlicher Importpfad (benötigt `--proto`) |
+| `--init-type <pkg.Msg>` | – | Proto-Typ der Initialnachricht (optional, wenn im JSON-Envelope enthalten) |
+| `--init-type-id <id>` | – | Wire-Typ-ID für `typed-length-le` (optional, wenn im JSON-Envelope enthalten) |
+| `--init-content <json>` | – | JSON der Initialnachricht (Envelope oder Message-Body) |
+| `--init-content-file <file>` | – | JSON-Datei der Initialnachricht (Envelope oder Message-Body) |
 | `--connect-timeout <dur>` | `5s` | Timeout pro Verbindungsversuch |
 | `--connect-retries <n>` | `5` | Anzahl der Verbindungsversuche |
 | `--retry-interval <dur>` | `1s` | Pause zwischen Verbindungsversuchen |
@@ -498,6 +502,35 @@ wurde vom Remotehost geschlossen“ protokollieren würde. Die maximale Wartezei
 dafür beträgt `--finish-timeout` (Standard `30s`). Große aufgezeichnete Lücken
 und Lücken in der Chunk-Nummerierung werden auf `stderr` gewarnt; das Timing
 bleibt dabei unverändert (mit `--max-gap` können große Pausen begrenzt werden).
+
+#### Initiale Nachricht beim Replay
+
+Beim Abspielen einzelner Chunks kann eine initiale Handshake-Nachricht fehlen,
+wenn sie nur im ersten Chunk aufgezeichnet wurde. Mit `--init-content-file`
+(oder `--init-content`) sendet Replay nach dem Verbindungsaufbau eine
+Proto-Nachricht an den Zielserver, bevor die aufgezeichneten Daten des Streams
+gesendet werden. Die Nachricht wird einmal pro neu geöffneter Zielverbindung
+gesendet (auch bei mehreren Streams/Chunks mit neuer Verbindung), aber nicht
+erneut bei einem `--reconnect`-Restart mit bereits erhaltener Queue.
+
+Das JSON kann als Envelope (`type`, optional `type_id`, `message`) oder – bei
+gesetztem `--init-type` – als reiner Message-Body angegeben werden. Für
+`typed-length-le` muss die Typ-ID im Envelope als `type_id` oder über
+`--init-type-id` angegeben werden. Bei `raw`-Framing wird die Option abgelehnt.
+
+```bash
+./build/default/protorecprep replay \
+  --rec recordings/session-.../capture-000003.pcr \
+  --target 127.0.0.1:55556 \
+  --proto proto/VersionMessage.proto \
+  --init-content-file proto/VersionMessage.json
+```
+
+Beispiel-Envelope (`proto/VersionMessage.json`):
+
+```json
+{"type":"sea.protocol.VersionInformation","type_id":0,"message":{"major":2,"patch":2}}
+```
 
 ### Passthrough-Optionen
 

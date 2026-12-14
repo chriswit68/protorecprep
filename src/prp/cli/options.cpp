@@ -600,6 +600,28 @@ bool parse_options(int argc, char** argv, Options& out, std::string& err) {
       out.send.has_every = true;
     } else if (key == "--send-count") {
       if (!need_u64(out.send.count)) return false;
+    } else if (key == "--init-type") {
+      if (!need_value(out.init_type)) return false;
+      out.init_message_enabled = true;
+    } else if (key == "--init-type-id") {
+      std::string text;
+      if (!need_value(text)) return false;
+      if (!parse_type_id(text, out.init_type_id)) {
+        err = "invalid --init-type-id (expected decimal or 0x hex): " + text;
+        return false;
+      }
+      out.init_type_id_set = true;
+      out.init_message_enabled = true;
+    } else if (key == "--init-content") {
+      if (!need_value(out.init_content)) return false;
+      out.init_content_is_file = false;
+      out.init_message_enabled = true;
+    } else if (key == "--init-content-file") {
+      std::string text;
+      if (!need_value(text)) return false;
+      out.init_content = text;
+      out.init_content_is_file = true;
+      out.init_message_enabled = true;
     } else if (key == "--rec") {
       std::string text;
       if (!need_value(text)) return false;
@@ -692,6 +714,12 @@ bool parse_options(int argc, char** argv, Options& out, std::string& err) {
   // silently ignoring the requested mode.
   if (out.progress_set && out.command != "replay") {
     err = "--progress is only valid for replay";
+    return false;
+  }
+
+  // Initial replay messages are only sent by the replay client.
+  if (out.init_message_enabled && out.command != "replay") {
+    err = "--init-* options are only valid for replay";
     return false;
   }
 
@@ -872,6 +900,16 @@ bool parse_options(int argc, char** argv, Options& out, std::string& err) {
       err = "--finish-timeout must be > 0";
       return false;
     }
+    if (out.init_message_enabled) {
+      if (out.proto_file.empty()) {
+        err = "--init-content/--init-content-file requires --proto <file.proto>";
+        return false;
+      }
+      if (out.init_content.empty()) {
+        err = "--init-content/--init-content-file is required";
+        return false;
+      }
+    }
     // --truncate is an inspect-only repair flag; silently accepting it during
     // replay would be misleading.
     if (out.truncate_damaged) {
@@ -950,14 +988,20 @@ void print_help() {
       "  --target <host:port>        Destination server (required)\n"
       "  --speed <factor>            Playback speed: 1.0 realtime, 0=max (default 1.0)\n"
       "  --direction <in|out|both>   Recorded direction to send (default in)\n"
-      "  --proto <file.proto>        Optional schema digest validation\n"
+      "  --proto <file.proto>        Optional schema digest validation (required for --init-*)\n"
       "  --proto-path <dir>          Additional import path (requires --proto)\n"
+      "  --init-type <pkg.Msg>       Proto type for the initial message (optional with envelope JSON)\n"
+      "  --init-type-id <id>         Wire type id for typed-length-le (optional with envelope JSON)\n"
+      "  --init-content <json>       JSON for an initial message sent after connect\n"
+      "  --init-content-file <file>  Read initial message JSON from file (envelope or body)\n"
+      "                              Sent once per newly opened target connection, before\n"
+      "                              replayed data. Not resent on --reconnect restarts.\n"
       "  --connect-timeout <dur>     Connect timeout per attempt (default 5s)\n"
       "  --connect-retries <n>       Total connect attempts (default 5)\n"
       "  --retry-interval <dur>      Delay between connect attempts (default 1s)\n"
       "  --reconnect                 Resume after a mid-stream connection loss\n"
       "  --max-gap <dur>             Cap idle gaps between records (default off)\n"
-       "  --finish-timeout <dur>      Max wait for pending writes at the end (default 30s)\n"
+      "  --finish-timeout <dur>      Max wait for pending writes at the end (default 30s)\n"
       "  --progress <mode>           Per-file progress on stderr: auto|line|inline|off\n"
       "                              (default auto: in-place on a terminal, plain lines\n"
       "                              otherwise, e.g. in containers and CI)\n"

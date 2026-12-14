@@ -101,6 +101,15 @@ struct Options {
   ProgressMode progress = ProgressMode::Auto;
   bool progress_set = false;
 
+  // replay: optional initial proto message sent once per newly opened target
+  // connection (before the first replayed data bytes on that stream).
+  bool init_message_enabled = false;
+  std::string init_type;          // optional when the JSON envelope provides "type"
+  std::string init_content;       // JSON (envelope or message body)
+  bool init_content_is_file = false;
+  bool init_type_id_set = false;
+  uint32_t init_type_id = 0;
+
   // passthrough
   size_t forward_queue = 16ull * 1024 * 1024;  // per-stream backlog before reads pause
   bool link_connections = false;  // close the other side when one connection ends

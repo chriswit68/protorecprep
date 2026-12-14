@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package sea.protocol;
+
+/* Version of this protocol send before anything else from both server and clients. All minor versions should be backwards compatible. Version has format "&ltMAJOR&gt.&ltMINOR&gt.&ltPATCH&gt", e.g.  1.0.0, each field is given as a separate int32 */
+message VersionInformation
+{
+    /* Major version */
+    int32 major = 4;
+
+    /* Minor version */
+    int32 minor = 5;
+
+    /* Patch version */
+    int32 patch = 6;
+
+    /* Version of the exporting software */
+    string interceptingSystemVersion = 2;
+
+    /* Vendor of the exporting software */
+    string interceptingSystemVendor = 3;
+
+    /* Name of the exporting software */
+    string interceptingSystemName = 7;
+
+    /* Config of the exporting software */
+    string interceptingSystemConfig = 8;
+}

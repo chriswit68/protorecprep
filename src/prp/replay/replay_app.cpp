@@ -24,8 +24,13 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include <google/protobuf/dynamic_message.h>
+#include <google/protobuf/struct.pb.h>
+#include <google/protobuf/util/json_util.h>
+
 #include "prp/lib.h"
 #include "prp/net/client.h"
+#include "prp/net/framer.h"
 #include "prp/proto/schema.h"
 #include "prp/util/log.h"
 
@@ -111,6 +116,150 @@ int64_t scaled_delay_ns(int64_t gap_ns, const Options& options) {
   return static_cast<int64_t>(capped);
 }
 
+struct InitMessageSpec {
+  std::string type_name;
+  bool has_type_id = false;
+  uint32_t type_id = 0;
+  std::string message_json;
+};
+
+bool parse_init_message_json(const std::string& json, const std::string& type_override,
+                             InitMessageSpec& out, std::string& err) {
+  google::protobuf::Value root;
+  const auto status = google::protobuf::util::JsonStringToMessage(json, &root);
+  if (!status.ok()) {
+    err = std::string(status.message());
+    return false;
+  }
+  if (root.kind_case() != google::protobuf::Value::kStructValue) {
+    err = "initial message JSON must be an object";
+    return false;
+  }
+  const auto& fields = root.struct_value().fields();
+
+  const auto type_it = fields.find("type");
+  if (type_it != fields.end()) {
+    if (type_it->second.kind_case() != google::protobuf::Value::kStringValue) {
+      err = "initial message field 'type' must be a string";
+      return false;
+    }
+    out.type_name = type_it->second.string_value();
+  }
+  if (!type_override.empty()) out.type_name = type_override;
+
+  const auto type_id_it = fields.find("type_id");
+  if (type_id_it != fields.end()) {
+    if (type_id_it->second.kind_case() != google::protobuf::Value::kNumberValue) {
+      err = "initial message field 'type_id' must be a number";
+      return false;
+    }
+    const double v = type_id_it->second.number_value();
+    if (!std::isfinite(v) || v < 0 || v > 0xFFFFFFFFull || std::floor(v) != v) {
+      err = "initial message field 'type_id' must be an unsigned 32-bit integer";
+      return false;
+    }
+    out.type_id = static_cast<uint32_t>(v);
+    out.has_type_id = true;
+  }
+
+  const auto msg_it = fields.find("message");
+  const bool envelope =
+      msg_it != fields.end() && msg_it->second.kind_case() == google::protobuf::Value::kStructValue;
+  if (envelope) {
+    std::string body;
+    const auto body_status = google::protobuf::util::MessageToJsonString(msg_it->second, &body);
+    if (!body_status.ok()) {
+      err = "could not encode initial message body: " + std::string(body_status.message());
+      return false;
+    }
+    out.message_json = std::move(body);
+  } else if (!type_override.empty()) {
+    // Body-only mode: the whole JSON object is the message body.
+    out.message_json = json;
+  } else if (msg_it != fields.end()) {
+    err = "initial message field 'message' must be a JSON object";
+    return false;
+  } else {
+    err = "initial message JSON needs a 'message' object (envelope) or --init-type with a message body";
+    return false;
+  }
+
+  if (out.type_name.empty()) {
+    err = "initial message type is missing (set 'type' in the JSON envelope or pass --init-type)";
+    return false;
+  }
+  return true;
+}
+
+bool build_init_message_bytes(const Options& options, const Schema& schema,
+                              rec::Framing framing,
+                              std::vector<uint8_t>& out, std::string& err) {
+  if (framing == rec::Framing::Raw) {
+    err = "--init-content/--init-content-file is not supported for raw framing";
+    return false;
+  }
+
+  std::string content = options.init_content;
+  if (options.init_content_is_file) {
+    if (!read_file(options.init_content, content, err)) {
+      err = "cannot read --init-content-file '" + options.init_content + "': " + err;
+      return false;
+    }
+  }
+
+  InitMessageSpec spec;
+  if (!parse_init_message_json(content, options.init_type, spec, err)) {
+    err = "invalid --init-content: " + err;
+    return false;
+  }
+  if (!spec.has_type_id && options.init_type_id_set) {
+    spec.type_id = options.init_type_id;
+    spec.has_type_id = true;
+  }
+
+  const google::protobuf::Descriptor* descriptor = schema.find_message(spec.type_name);
+  if (!descriptor && !options.proto_package.empty()) {
+    descriptor = schema.find_message(options.proto_package + "." + spec.type_name);
+  }
+  if (!descriptor) {
+    err = "init message type '" + spec.type_name + "' not found in schema";
+    return false;
+  }
+
+  google::protobuf::DynamicMessageFactory factory(schema.pool());
+  std::unique_ptr<google::protobuf::Message> message(factory.GetPrototype(descriptor)->New());
+  if (!json_to_message(spec.message_json, *message, false, err)) {
+    err = "invalid --init-content: " + err;
+    return false;
+  }
+
+  std::string serialized;
+  if (!message->SerializeToString(&serialized)) {
+    err = "could not serialize initial message";
+    return false;
+  }
+
+  std::string framed;
+  if (framing == rec::Framing::VarintLength) {
+    framed = frame_message(serialized);
+  } else if (framing == rec::Framing::TypedLengthLE) {
+    if (!spec.has_type_id) {
+      err = "initial message for typed-length-le framing requires 'type_id' in the JSON envelope";
+      return false;
+    }
+    framed = frame_typed_message(spec.type_id, serialized);
+  } else {
+    err = "unsupported framing for initial message";
+    return false;
+  }
+
+  out.assign(framed.begin(), framed.end());
+  log_printf(LogLevel::Info,
+             "prepared initial replay message type=%s bytes=%zu framing=%s",
+             std::string(descriptor->full_name()).c_str(), out.size(), rec::framing_name(framing));
+  return true;
+}
+
 class ReplayRunner {
  public:
   using Strand = asio::strand<asio::io_context::executor_type>;
@@ -181,6 +330,13 @@ class ReplayRunner {
                direction_name(options_.replay_direction).c_str());
 
     if (!open_next_file()) return;
+    if (options_.init_message_enabled) {
+      std::string init_err;
+      if (!build_init_message_bytes(options_, schema_, session_framing_, init_bytes_, init_err)) {
+        complete(2, init_err);
+        return;
+      }
+    }
     load_next_record();
   }
 
@@ -555,6 +711,11 @@ class ReplayRunner {
     });
     client->start();
     client->start_reading();
+    if (!init_bytes_.empty()) {
+      client->write(std::vector<uint8_t>(init_bytes_));
+      log_printf(LogLevel::Debug, "stream %u: queued initial replay message (%zu bytes)", stream_id,
+                 init_bytes_.size());
+    }
     return client;
   }
 
@@ -688,6 +849,7 @@ class ReplayRunner {
   std::map<uint32_t, std::shared_ptr<ClientConnection>> stream_clients_;
   std::set<std::shared_ptr<ClientConnection>> live_clients_;
   std::map<uint32_t, unsigned> reconnect_counts_;
+  std::vector<uint8_t> init_bytes_;
 
   bool finishing_ = false;
   bool completed_ = false;

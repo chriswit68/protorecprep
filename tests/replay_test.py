@@ -1049,6 +1049,76 @@ def test_missing_chunk_warning(binary: str, workdir: str) -> None:
           f"missing chunk warning absent: {result.stderr}")
 
 
+def build_typed_frame(type_id: int, payload: bytes) -> bytes:
+    return struct.pack("<II", type_id, len(payload)) + payload
+
+
+def test_init_message_on_replay(binary: str, proto: str, workdir: str) -> None:
+    """An initial proto message can be injected when replaying a later chunk."""
+    proto_dir = os.path.dirname(proto)
+    version_proto = os.path.join(proto_dir, "VersionMessage.proto")
+    version_json = os.path.join(proto_dir, "VersionMessage.json")
+    check(os.path.exists(version_proto), f"missing {version_proto}")
+    check(os.path.exists(version_json), f"missing {version_json}")
+
+    def rec_typed(out_dir: str, messages: list[bytes]) -> None:
+        os.makedirs(out_dir, exist_ok=True)
+        port = pick_port()
+        stderr_path = os.path.join(out_dir, "record-stderr.log")
+        stderr_file = open(stderr_path, "wb")
+        proc = subprocess.Popen(
+            [binary, "record", "--listen", f"127.0.0.1:{port}", "--out", out_dir, "--flat",
+             "--proto", version_proto, "--framing", "typed-length-le",
+             "--type-map", "0=sea.protocol.VersionInformation",
+             "--fsync-interval", "0", "--write-batch", "4KiB", "--log-level", "warn"],
+            stdout=subprocess.DEVNULL, stderr=stderr_file)
+        try:
+            sock = wait_for_server(port, time.time() + 10.0)
+            for msg in messages:
+                sock.sendall(msg)
+                time.sleep(0.05)
+            sock.close()
+        finally:
+            _finish_recorder(proc, stderr_file, stderr_path)
+
+    handshake = build_typed_frame(0, b"\x20\x02\x30\x02")  # major=2, patch=2
+    payload = build_typed_frame(0, b"\x20\x09\x30\x09")    # major=9, patch=9
+
+    hs_dir = os.path.join(workdir, "init-hs")
+    pl_dir = os.path.join(workdir, "init-pl")
+    rec_typed(hs_dir, [handshake])
+    rec_typed(pl_dir, [payload])
+
+    hs_files = capture_files(hs_dir)
+    pl_files = capture_files(pl_dir)
+    check(len(hs_files) == 1, f"expected one handshake capture: {hs_files}")
+    check(len(pl_files) == 1, f"expected one payload capture: {pl_files}")
+
+    ref_data, ref_result, _ = replay_to_sink(binary, ["--rec", hs_files[0]], ["--speed", "0", "--log-level", "warn"])
+    check(ref_result.returncode == 0, f"reference replay failed: {ref_result.stderr}")
+    check(ref_data == handshake, f"reference replay mismatch: {ref_data!r}")
+
+    # Envelope JSON (example file): contains type, type_id, message.
+    got_data, got_result, _ = replay_to_sink(
+        binary,
+        ["--rec", pl_files[0], "--proto", version_proto, "--init-content-file", version_json],
+        ["--speed", "0", "--log-level", "warn"])
+    check(got_result.returncode == 0, f"init replay failed: {got_result.stderr}")
+    check(got_data == handshake + payload,
+          f"init replay mismatch: expected {(handshake + payload)!r}, got {got_data!r}")
+
+    # Body-only JSON + explicit type/type-id also works.
+    got2, res2, _ = replay_to_sink(
+        binary,
+        ["--rec", pl_files[0], "--proto", version_proto,
+         "--init-type", "sea.protocol.VersionInformation", "--init-type-id", "0",
+         "--init-content", '{"major":2,"patch":2}'],
+        ["--speed", "0", "--log-level", "warn"])
+    check(res2.returncode == 0, f"init replay (body-only) failed: {res2.stderr}")
+    check(got2 == handshake + payload,
+          f"init replay (body-only) mismatch: expected {(handshake + payload)!r}, got {got2!r}")
+
+
 def main() -> int:
     binary = os.path.abspath(sys.argv[1])
     proto = os.path.abspath(sys.argv[2])
@@ -1071,6 +1141,7 @@ def main() -> int:
         test_long_recorded_gaps(binary, workdir)
         if not os.environ.get("PRP_SKIP_PROTO_TESTS"):
             test_proto_validation(binary, proto, workdir)
+            test_init_message_on_replay(binary, proto, workdir)
         print("replay integration test passed")
         return 0
     finally:

@@ -525,6 +525,48 @@ void test_replay_options() {
                   "include"},
                  options, err));
   }
+  {
+    prp::Options options;
+    std::string err;
+    CHECK(parse({"protorecprep", "replay", "--rec", "a.pcr", "--target", "h:1",
+                 "--proto", "msg.proto", "--init-content-file", "init.json"}, options, err));
+    CHECK(options.init_message_enabled);
+    CHECK_EQ(options.init_type, std::string());
+    CHECK_EQ(options.init_content, std::string("init.json"));
+    CHECK(options.init_content_is_file);
+  }
+  {
+    prp::Options options;
+    std::string err;
+    CHECK(parse({"protorecprep", "replay", "--rec", "a.pcr", "--target", "h:1",
+                 "--proto", "msg.proto", "--init-type", "pkg.Msg",
+                 "--init-content", "{\"a\":1}"}, options, err));
+    CHECK(options.init_message_enabled);
+    CHECK_EQ(options.init_type, std::string("pkg.Msg"));
+    CHECK_EQ(options.init_content, std::string("{\"a\":1}"));
+    CHECK(!options.init_content_is_file);
+  }
+  {
+    prp::Options options;
+    std::string err;
+    CHECK(!parse({"protorecprep", "replay", "--rec", "a.pcr", "--target", "h:1",
+                  "--init-content-file", "init.json"}, options, err));
+    CHECK(err.find("--proto") != std::string::npos);
+  }
+  {
+    prp::Options options;
+    std::string err;
+    CHECK(!parse({"protorecprep", "record", "--out", "/tmp/out", "--proto", "m.proto",
+                  "--init-content-file", "init.json"}, options, err));
+    CHECK(err.find("replay") != std::string::npos);
+  }
+  {
+    prp::Options options;
+    std::string err;
+    CHECK(!parse({"protorecprep", "replay", "--rec", "a.pcr", "--target", "h:1",
+                  "--proto", "m.proto", "--init-type", "pkg.Msg"}, options, err));
+    CHECK(err.find("--init-content") != std::string::npos);
+  }
 }
 
 void test_passthrough_options() {
